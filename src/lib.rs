@@ -14,6 +14,7 @@ pub mod logs;
 pub mod mcp_inventory;
 pub mod memory;
 pub mod mission;
+pub mod patch;
 pub mod prompts;
 pub mod ratelimit;
 pub mod relay;

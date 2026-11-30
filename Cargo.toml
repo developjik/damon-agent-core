@@ -49,6 +49,16 @@ axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 rustls = { version = "0.23.45", features = ["ring"] }
 ignore = "0.4"
 
+# Patch engine (#31): Tree-sitter grammars are the shadow-parse
+# pre-validation for a patched file. Each grammar is compiled in and
+# loaded lazily on the first patch of its file type, so a language a
+# session never touches costs nothing at run time.
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+
 # Process-group signaling for tree kills on Unix (see transport.rs).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
