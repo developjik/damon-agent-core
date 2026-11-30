@@ -13,6 +13,12 @@
 //! the temp file inherits the original's mode, and the rename happens at
 //! the real path, so patching through a symlink updates its target
 //! instead of replacing the link with a regular file.
+//!
+//! The temp file is created with `O_EXCL` (`create_new`). A predictable
+//! name in a directory a second local user can write to is otherwise an
+//! attack: plant a symlink at the temp path and the write lands wherever
+//! it points, with the patching process's privileges. `create_new` refuses
+//! to open anything that already exists, symlinks included.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -29,12 +35,17 @@ pub(crate) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "patch".to_string());
     let temp = directory.join(format!(".{name}.damon-patch-{}.tmp", unique_suffix()));
-
     let metadata = std::fs::metadata(path).ok();
+
+    let mut created = false;
     let result = (|| -> io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        created = true;
         if let Some(metadata) = &metadata {
-            // Keep exec bits and group/other access. File::create would
+            // Keep exec bits and group/other access. A bare create would
             // otherwise hand the file the default 0666 & !umask.
             let _ = file.set_permissions(metadata.permissions());
         }
@@ -44,9 +55,14 @@ pub(crate) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
         std::fs::rename(&temp, path)
     })();
 
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-        return result;
+    if let Err(error) = result {
+        // Only a file this call created is ours to remove: a name that
+        // already existed (someone else's file, or a planted symlink) is
+        // left alone.
+        if created {
+            let _ = std::fs::remove_file(&temp);
+        }
+        return Err(error);
     }
 
     // Make the rename itself durable on Unix. Best effort: the data is
@@ -62,14 +78,16 @@ pub(crate) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Unique enough for concurrent writers in one directory: process id plus
-/// a counter that never repeats within the process.
+/// Unpredictable and unique: a random UUID plus the process id, so two
+/// writers in one directory cannot collide and a local user cannot guess
+/// the path ahead of time.
 fn unique_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     format!(
-        "{}-{}",
+        "{}-{}-{}",
         std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        uuid::Uuid::new_v4().simple()
     )
 }
 

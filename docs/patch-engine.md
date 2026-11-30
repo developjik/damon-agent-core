@@ -40,17 +40,31 @@ Three passes, strongest evidence first:
 
 The fuzzy score is the aligned average of per-line similarities, each
 compared on *tokens* after normalization (`src/patch/score.rs`):
-indentation and whitespace runs vanish, a line's comment tail is not part
-of its code tokens, and two comment-only lines compare at 0.9. A changed
-*code* token does move the score — that is what keeps a patch from
-anchoring onto the wrong function — and a comment line never stands in
-for a code line.
+indentation and whitespace runs vanish, a line's comment tail (including
+a Python `#` comment) is not part of its code tokens, and two comment-only
+lines compare at 0.9. A changed *code* token does move the score — that is
+what keeps a patch from anchoring onto the wrong function — and a comment
+line never stands in for a code line. Token *order* also counts: the
+similarity blends a bag-of-tokens Dice score with the same measure over
+adjacent token pairs, so `end - start` and `start - end` are similar but
+not identical.
+
+A hunk's `-` lines are treated differently from its context: the context
+may drift, but the line being **removed must still carry that code in the
+file**. Comments and indentation may differ; the tokens may not. A
+removal whose pair has different code, or no pair at all, fails as
+`PatchError::RemovalMissing` instead of deleting the nearest line — that
+silent corruption is the one outcome worse than a rejected patch (and it
+makes re-applying an applied patch fail instead of removing its
+replacement).
 
 Two rules turn scores into a decision:
 
 - **Distance penalty** — an equal-similarity tie resolves to the anchor
   nearest the declared line, so the outcome is reproducible instead of
-  depending on scan order.
+  depending on scan order. It is a tie-break, not a score adjustment: a
+  distance cost subtracted from the score could outrank a genuinely
+  better target, so similarity always decides first.
 - **Ambiguity margin** — the best anchor must beat the next
   non-overlapping one by `ambiguity_margin`. A near-tie fails as
   `PatchError::Ambiguous` rather than guessing: a misplaced edit costs far
@@ -76,8 +90,19 @@ Consequences worth knowing:
   else deleted is not resurrected.
 - A CRLF file stays CRLF even when the patch arrived LF-only.
 - A file that ends without a newline keeps ending without one through a
-  middle edit, and through a rewrite of its final line (the standard
-  `\ No newline at end of file` marker is honored when present).
+  middle edit, and through a rewrite of its final line. The standard
+  `\ No newline at end of file` marker is honored on both sides: on the
+  result side it means "no newline", on the removed side it means the
+  patch is *adding* the missing newline back.
+- An added line follows its block when the block moved deeper: the
+  indentation shift is taken from the matched *code* lines only (a comment
+  that moved says nothing about the block), must be the same for every one
+  of them, and is applied only when the patch's own prefix is a prefix of
+  the replacement line. Lines inside an open triple-quoted string are left
+  alone — that whitespace is data, not indentation.
+- An empty file gets the newline a normal patch implies (`+hello` means
+  `hello\n`), rather than inheriting a "no trailing newline" shape it
+  never had.
 
 ## Shadow validation
 
@@ -104,6 +129,11 @@ best-effort directory sync on Unix). A rename is atomic within a
 filesystem, so a reader sees the old bytes or the new ones, never a
 mixture. `apply_patch_file` canonicalizes first, so patching through a
 symlink updates the target instead of replacing the link.
+
+The temp path carries a random UUID and is opened with `create_new`
+(`O_EXCL`): a predictable name in a directory another local user can write
+to is an attack — plant a symlink there and the write lands wherever it
+points, with the patching process's privileges.
 
 If the rendered text equals the original (a no-op patch), nothing is
 written at all.
@@ -139,8 +169,9 @@ All variants of `PatchError` mean the file on disk is unchanged.
 
 | variant | when |
 |---|---|
-| `Parse` | not one file's unified diff (no hunk, broken header, garbage body line, second file) |
+| `Parse` | not one file's unified diff (no hunk, broken header, garbage body line, second file — `diff --git` or a `---`/`+++` pair followed by `@@`) |
 | `NotAnchored` | no candidate reached the threshold (reports best score, line, distance) |
+| `RemovalMissing` | a `-` line's code is not in the file — the patch would delete content it never saw |
 | `Ambiguous` | the best two anchors are within the margin |
 | `OutOfOrder` | hunks are not in file order |
 | `Syntax` | the shadow file did not parse (`diagnostics()` returns them) |

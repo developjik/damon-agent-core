@@ -169,6 +169,20 @@ pub enum PatchError {
         runner_line: usize,
         margin: f64,
     },
+    /// A hunk deletes a line that is not in the file. The context may
+    /// drift; the line being removed may not — deleting the nearest line
+    /// instead is exactly the silent corruption this engine exists to
+    /// prevent.
+    #[error(
+        "hunk {hunk}/{total}: the line to remove differs from the file (closest {similarity:.2} at line {line}): `{expected}` — only comments and whitespace may differ on a deleted line"
+    )]
+    RemovalMissing {
+        hunk: usize,
+        total: usize,
+        expected: String,
+        similarity: f64,
+        line: usize,
+    },
     /// A hunk's declared position is earlier than the hunk before it.
     #[error(
         "hunk {hunk}/{total} targets line {line}, before hunk {previous_hunk} at line {previous}; hunks must be in file order"
@@ -419,8 +433,10 @@ mod tests {
 
     #[test]
     fn a_fuzzy_anchor_is_reported_and_warned() {
-        let original = "// top\nfn main() {\n    let a = 1;\n}\n";
-        let patch = "@@ -9,2 +9,2 @@\n fn main() {\n-    let a = 2;\n+    let a = 3;\n";
+        // Declared at line 9, actually at line 3; the deleted line is really
+        // there, only a comment above it is new.
+        let original = "fn main() {\n    // added later\n    let a = 1;\n}\n";
+        let patch = "@@ -9,2 +9,2 @@\n fn main() {\n-    let a = 1;\n+    let a = 3;\n";
         let out = render(original, patch).unwrap();
         assert!(!out.report.hunks[0].exact);
         assert!(

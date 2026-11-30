@@ -18,13 +18,23 @@
   declared line, or a single match within the search window) outranks
   everything, a pure insertion anchors on its line number, and the rest
   are scored by token-level similarity — indentation, whitespace runs and
-  comment tails do not count, two comment-only lines compare at 0.9, but a
-  changed *code* token does lower the score, and a comment never stands in
-  for a code line.
+  comment tails (Python `#` included) do not count, two comment-only lines
+  compare at 0.9, but a changed *code* token does lower the score, and a
+  comment never stands in for a code line. Token order counts too: a
+  bag-of-tokens Dice score blended with adjacent token pairs keeps
+  `end - start` from passing as `start - end`.
+- A hunk's `-` lines are held to a stricter rule than its context: the
+  context may drift, but the line being **removed must still carry that
+  code in the file**. Comments and indentation may differ; the tokens may
+  not. A removal whose pair carries different code (or has no pair) fails
+  as `RemovalMissing` instead of deleting the nearest line — and a second
+  application of an applied patch therefore fails instead of removing its
+  replacement.
 - Two rules turn a score into a decision. An **equal-similarity tie
-  resolves to the anchor nearest the declared line** (a distance penalty),
-  so the same patch always lands the same way instead of depending on scan
-  order. And the best anchor must beat the next non-overlapping one by
+  resolves to the anchor nearest the declared line** (a distance tie-break
+  — similarity always decides first, so the tie-break cannot outrank a
+  better-scoring target), so the same patch always lands the same way
+  instead of depending on scan order. And the best anchor must beat the next non-overlapping one by
   `ambiguity_margin`, or the patch fails as `ambiguous` — a patch applied
   to the wrong place costs far more than one rejected. Exactly the
   configured margin is still distinguishable, and `margin: 0.0` opts out.
@@ -33,8 +43,14 @@
   else deleted is not resurrected, and nothing the patch did not address is
   rewritten. The file's own line endings survive (a CRLF file stays CRLF
   with an LF-only patch), and a file that ends without a newline keeps
-  ending that way through a middle edit and through a final-line rewrite
-  (`\ No newline at end of file` is honored).
+  ending that way through a middle edit and through a final-line rewrite —
+  with `\ No newline at end of file` read per side, so a marker on the
+  removed line means the patch is *adding* the newline back. An empty file
+  gets the newline a normal patch implies, and an added line follows its
+  block when the block moved deeper (the indentation shift comes from the
+  matched code lines, all of which must agree), so a Python statement that
+  moved into an `if` stays inside it — while a moved *comment* does not drag
+  code with it and the inside of a triple-quoted string is left alone.
 - **Shadow validation** parses the whole post-patch file and returns
   `ERROR`/`MISSING` nodes as positioned diagnostics (`line:col: unexpected
   …`) with the patch rejected, so broken code never reaches the disk and
@@ -45,7 +61,9 @@
   `SyntaxCheck::Skipped`, never a block.
 - `apply_patch_file` canonicalizes first (patching through a symlink
   updates its target, keeping the link) and preserves the target's
-  permission bits. A no-op patch writes nothing. `render_patch` offers the
+  permission bits. The temp file name carries a random UUID and is opened
+  with `O_EXCL` (`create_new`), so a planted symlink in a shared directory
+  cannot redirect the write. A no-op patch writes nothing. `render_patch` offers the
   same pipeline in memory with no IO.
 - `ApplyOptions` carries the knobs: `similarity_threshold` (0.60),
   `ambiguity_margin` (0.05), `search_window` (±250 lines, `None` = whole
@@ -54,11 +72,12 @@
   a miscounted hunk header, a fuzzy anchor that moved, or a missing
   grammar.
 - Tests: unit coverage for the tokenizer/similarity boundaries (comment
-  paraphrase vs code change, attributes, strings, Korean text), the parser
-  (CRLF, bare empty context line, EOF marker, multi-file refusal), the
-  anchoring rules (exact precedence, moved block, nearest of two,
-  equidistant ambiguity, margin boundary, out-of-order hunks) and the
-  atomic write; `tests/patch_engine.rs` covers the issue's acceptance
+  paraphrase vs code change, token order, attributes, strings, Korean
+  text), the parser (CRLF, bare empty context line, per-side EOF markers,
+  `diff --git` and plain `diff -u` multi-file refusal), the anchoring rules
+  (exact precedence, moved block, nearest of two, equidistant ambiguity,
+  margin boundary, out-of-order hunks, no hunk reusing another's lines, a
+  missing removal line) and the atomic write; `tests/patch_engine.rs` covers the issue's acceptance
   criteria end to end on real files, including `one bad hunk leaves the
   file byte-identical` and `a syntax error writes nothing`. Docs:
   `docs/patch-engine.md` (+ `.ko.md`).

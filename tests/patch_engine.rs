@@ -131,7 +131,29 @@ fn a_rewritten_code_line_is_not_mistaken_for_comment_drift() {
 +    let count = compute(&users, 2);
 ";
     let err = apply(&path, patch).unwrap_err();
-    assert!(matches!(err, PatchError::NotAnchored { .. }), "{err}");
+    assert!(
+        matches!(
+            err,
+            PatchError::RemovalMissing { .. } | PatchError::NotAnchored { .. }
+        ),
+        "{err}"
+    );
+    assert_eq!(contents(&path), body);
+    assert_no_temp_files(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_removal_of_a_line_the_file_does_not_have_is_refused() {
+    // The surrounding context still matches; only the deleted line was
+    // replaced by someone else. Deleting the nearest line instead would
+    // remove content the patch never saw.
+    let dir = temp_dir("removal-missing");
+    let body = "keep one\nkeep two\nkeep three\nnew-setting = 2\nkeep five\nkeep six\n";
+    let path = write(&dir, "notes.txt", body);
+    let patch = "@@ -1,6 +1,6 @@\n keep one\n keep two\n keep three\n-obsolete = 1\n+obsolete = 3\n keep five\n keep six\n";
+    let err = apply(&path, patch).unwrap_err();
+    assert!(matches!(err, PatchError::RemovalMissing { .. }), "{err}");
     assert_eq!(contents(&path), body);
     assert_no_temp_files(&dir);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -313,8 +335,30 @@ fn applying_the_same_patch_twice_does_not_double_apply() {
     // The pre-patch line is gone, so the retry cannot anchor — it is refused,
     // and the applied file stays exactly as it is.
     let err = apply(&path, patch).unwrap_err();
-    assert!(matches!(err, PatchError::NotAnchored { .. }), "{err}");
+    assert!(
+        matches!(
+            err,
+            PatchError::RemovalMissing { .. } | PatchError::NotAnchored { .. }
+        ),
+        "{err}"
+    );
     assert_eq!(contents(&path), "a\nB\nc\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_second_hunk_never_edits_the_lines_the_first_one_took() {
+    // `alpha` exists once; both hunks want it.
+    let dir = temp_dir("hunk-overlap");
+    let body = "alpha\nbeta\ngamma\n";
+    let path = write(&dir, "notes.txt", body);
+    let patch = "@@ -1,1 +1,1 @@\n-alpha\n+A\n@@ -1,1 +1,1 @@\n-alpha\n+B\n";
+    let err = apply(&path, patch).unwrap_err();
+    assert!(
+        matches!(err, PatchError::NotAnchored { hunk: 2, .. }),
+        "{err}"
+    );
+    assert_eq!(contents(&path), body);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -333,6 +377,151 @@ fn patching_through_a_symlink_updates_the_target() {
             .is_symlink()
     );
     assert!(contents(&target).contains("let a = 9;"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_empty_file_gains_the_newline_the_patch_asks_for() {
+    let dir = temp_dir("empty-file");
+    let path = write(&dir, "notes.txt", "");
+    apply(&path, "@@ -0,0 +1,1 @@\n+hello\n").unwrap();
+    assert_eq!(contents(&path), "hello\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_patch_can_add_the_final_newline_the_file_was_missing() {
+    // The marker on the removed line says the old side had no newline; the
+    // new side does.
+    let dir = temp_dir("restore-newline");
+    let path = write(&dir, "notes.txt", "a\nb");
+    let patch = "@@ -2,1 +2,1 @@\n-b\n\\ No newline at end of file\n+b\n";
+    apply(&path, patch).unwrap();
+    assert_eq!(contents(&path), "a\nb\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_python_statement_that_moved_into_a_block_keeps_the_blocks_indent() {
+    // The file moved `store()` inside the `if` after the patch was written.
+    // The replacement must follow it there, or it runs unconditionally.
+    let dir = temp_dir("python-indent");
+    let body = "def save(enabled):\n    if enabled:\n        log()\n        store()\n";
+    let path = write(&dir, "tool.py", body);
+    let patch = "@@ -1,2 +1,2 @@\n def save(enabled):\n-    store()\n+    persist()\n";
+    let report = apply(&path, patch).unwrap();
+    assert_eq!(report.syntax, SyntaxCheck::Clean("python"));
+    assert_eq!(
+        contents(&path),
+        "def save(enabled):\n    if enabled:\n        log()\n        persist()\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_moved_comment_does_not_rebase_the_code_beside_it() {
+    // The comment moved into the `if`; the call did not. Rebasing the
+    // replacement on the comment's indentation would make it conditional.
+    let dir = temp_dir("python-comment-shift");
+    let body = "def save(enabled):\n    if enabled:\n        # save the result\n    store()\n";
+    let path = write(&dir, "tool.py", body);
+    let patch = "@@ -1,2 +1,2 @@\n # save the result\n-    store()\n+    persist()\n";
+    let report = apply(&path, patch).unwrap();
+    assert_eq!(report.syntax, SyntaxCheck::Clean("python"));
+    assert_eq!(
+        contents(&path),
+        "def save(enabled):\n    if enabled:\n        # save the result\n    persist()\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_nested_block_that_moved_as_a_whole_still_rebases() {
+    // The `if` moved one level deeper and its body moved with it: both
+    // patch lines shift by the same four columns, at different depths.
+    let dir = temp_dir("python-nested-shift");
+    let body = "def save(enabled):\n    if enabled:\n        if other:\n            store()\n";
+    let path = write(&dir, "tool.py", body);
+    let patch = "\
+@@ -1,3 +1,3 @@
+ def save(enabled):
+     if other:
+-        store()
++        persist()
+";
+    let report = apply(&path, patch).unwrap();
+    assert_eq!(report.syntax, SyntaxCheck::Clean("python"));
+    assert_eq!(
+        contents(&path),
+        "def save(enabled):\n    if enabled:\n        if other:\n            persist()\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn triple_quotes_in_a_comment_do_not_switch_off_rebasing() {
+    let dir = temp_dir("python-quote-comment");
+    let body =
+        "def save(enabled):\n    if enabled:\n        # \"\"\"save the result\n        store()\n";
+    let path = write(&dir, "tool.py", body);
+    let patch = "\
+@@ -1,3 +1,3 @@
+ def save(enabled):
+     # \"\"\"save the result
+-    store()
++    persist()
+";
+    let report = apply(&path, patch).unwrap();
+    assert_eq!(report.syntax, SyntaxCheck::Clean("python"));
+    assert_eq!(
+        contents(&path),
+        "def save(enabled):\n    if enabled:\n        # \"\"\"save the result\n        persist()\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_multiline_string_value_is_not_reindented() {
+    // The call moves into the `if`; the string's own line breaks are data.
+    let dir = temp_dir("python-multiline");
+    let body = "def save(enabled):\n    if enabled:\n        store()\n";
+    let path = write(&dir, "tool.py", body);
+    let patch = "\
+@@ -1,2 +1,2 @@
+ def save(enabled):
+-    store()
++    store(\"\"\"first
++    second\"\"\")
+";
+    let report = apply(&path, patch).unwrap();
+    assert_eq!(report.syntax, SyntaxCheck::Clean("python"));
+    assert_eq!(
+        contents(&path),
+        "def save(enabled):\n    if enabled:\n        store(\"\"\"first\n    second\"\"\")\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_plain_diff_u_multi_file_patch_is_refused() {
+    let dir = temp_dir("multi-file-u");
+    let body = "a\nb\n";
+    let path = write(&dir, "notes.txt", body);
+    let patch = "\
+--- old/one.txt\t2026-11-30 10:00:00
++++ new/one.txt\t2026-11-30 10:00:00
+@@ -1,1 +1,1 @@
+-a
++A
+--- old/two.txt\t2026-11-30 10:00:00
++++ new/two.txt\t2026-11-30 10:00:00
+@@ -1,1 +1,1 @@
+-b
++B
+";
+    let err = apply(&path, patch).unwrap_err();
+    assert!(matches!(err, PatchError::Parse(_)), "{err}");
+    assert_eq!(contents(&path), body);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -51,8 +51,14 @@ pub(crate) struct Hunk {
     /// New-side line count claimed by the header — advisory only.
     pub declared_new: usize,
     pub lines: Vec<HunkLine>,
-    /// The hunk ended with `\ No newline at end of file`.
-    pub eof_no_newline: bool,
+    /// The hunk's last *new-side* line was marked
+    /// `\ No newline at end of file` — the result has no trailing newline.
+    pub new_no_newline: bool,
+    /// A *pre-patch* line carried that marker: the old file had no trailing
+    /// newline there. A patch that rewrites that line without the marker is
+    /// adding the newline back, and the renderer must not preserve the old
+    /// shape over it.
+    pub old_no_newline: bool,
 }
 
 impl Hunk {
@@ -138,7 +144,8 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Hunk>, ParseError> {
                 declared_old: header.old_len,
                 declared_new: header.new_len,
                 lines: Vec::new(),
-                eof_no_newline: false,
+                new_no_newline: false,
+                old_no_newline: false,
             });
             continue;
         }
@@ -153,14 +160,40 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Hunk>, ParseError> {
         if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
             return Err(ParseError::MultiFile { line: line_no });
         }
+        // A plain `diff -u` concatenation has no `diff --git` line: the next
+        // file starts with a `---`/`+++` header pair followed by its first
+        // `@@`. Inside a hunk body those three lines can only be a file
+        // boundary — a body line pair (`-­- x` / `+++ y` for a `--` comment)
+        // is never followed by a hunk header without that header belonging
+        // to a new file.
+        // ...but only once the hunk body has started: `diff -U0` of a
+        // one-file change can end a hunk whose whole body is
+        // `--- old note` / `+++ new note`, with the file's next `@@` right
+        // after it. Reading a header pair as body cannot corrupt a file
+        // once the hunk has begun, so an early pair is always body; a pair
+        // after body lines is a boundary even when the hunk header lied
+        // about its line count — refusing a strange patch is better than
+        // mixing two files.
+        if !hunk.lines.is_empty()
+            && line.starts_with("--- ")
+            && raw
+                .get(index + 1)
+                .is_some_and(|next| next.starts_with("+++ "))
+            && raw
+                .get(index + 2)
+                .is_some_and(|next| next.starts_with("@@"))
+        {
+            return Err(ParseError::MultiFile { line: line_no });
+        }
 
         if line.is_empty() && index + 1 == raw.len() {
             // The artifact of the patch text's own final newline, not a
             // body line.
             continue;
         }
-        // A body line replaces any `\ No newline` marker that preceded it.
-        hunk.eof_no_newline = false;
+        // A marker's new-side claim only holds while it closes the hunk;
+        // the old-side claim is about a line already read, so it stays.
+        hunk.new_no_newline = false;
         match line.chars().next() {
             None => {
                 // A bare empty line: git writes " " for an empty context
@@ -184,9 +217,18 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Hunk>, ParseError> {
             }),
             Some('\\') => {
                 // "\ No newline at end of file" describes the line above.
-                // It only means something when it closes the hunk; a
-                // later body line clears it again.
-                hunk.eof_no_newline = true;
+                match hunk.lines.last().map(|l| l.kind) {
+                    // A trailing context line is both sides at once.
+                    Some(HunkLineKind::Context) | None => {
+                        hunk.new_no_newline = true;
+                        hunk.old_no_newline = true;
+                    }
+                    Some(HunkLineKind::Add) => hunk.new_no_newline = true,
+                    Some(HunkLineKind::Remove) => {
+                        hunk.old_no_newline = true;
+                        hunk.new_no_newline = false;
+                    }
+                }
             }
             Some(_) => {
                 return Err(ParseError::Garbage {
@@ -308,18 +350,110 @@ index 1111111..2222222 100644
     #[test]
     fn eof_no_newline_marker_is_captured() {
         let hunks = parse("@@ -1,1 +1,1 @@\n-a\n+b\n\\ No newline at end of file\n").unwrap();
-        assert!(hunks[0].eof_no_newline);
+        assert!(hunks[0].new_no_newline);
+        assert!(!hunks[0].old_no_newline);
     }
 
     #[test]
-    fn a_marker_followed_by_another_line_is_not_the_eof_marker() {
-        let hunks = parse("@@ -1,2 +1,2 @@\n-a\n\\ No newline at end of file\n+b\n c\n").unwrap();
-        assert!(!hunks[0].eof_no_newline);
+    fn a_marker_on_the_old_side_only_stops_claiming_the_new_side() {
+        // Both sides lack a newline: the result has none either.
+        let hunks = parse(
+            "@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n",
+        )
+        .unwrap();
+        assert!(hunks[0].old_no_newline);
+        assert!(hunks[0].new_no_newline);
+    }
+
+    #[test]
+    fn a_marker_on_a_removed_line_that_is_replaced_says_the_new_side_has_one() {
+        // git writes this when the patch *adds* the missing final newline.
+        let hunks = parse("@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+a\n").unwrap();
+        assert!(hunks[0].old_no_newline);
+        assert!(!hunks[0].new_no_newline);
+    }
+
+    #[test]
+    fn a_marker_followed_by_another_line_stops_claiming_the_result_side() {
+        let hunks = parse("@@ -1,2 +1,2 @@\n-a\n+b\n\\ No newline at end of file\n c\n").unwrap();
+        // The marker described `+b`; the hunk does not end there, so neither
+        // side's tail has a claim.
+        assert!(!hunks[0].new_no_newline);
+        assert!(!hunks[0].old_no_newline);
+    }
+
+    #[test]
+    fn a_diff_u_zero_hunk_that_looks_like_a_header_is_still_body() {
+        // One file: line 1 is `-- old note` → `++ new note`, line 3 changes.
+        // The first hunk's whole body is the `---`/`+++`-looking pair.
+        let patch = "\
+--- notes.txt
++++ notes.txt
+@@ -1 +1 @@
+--- old note
++++ new note
+@@ -3 +3 @@
+-old value
++new value
+";
+        let hunks = parse(patch).unwrap();
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].lines[0].text, "-- old note");
+        assert_eq!(hunks[0].lines[1].text, "++ new note");
     }
 
     #[test]
     fn rejects_text_without_hunks() {
         assert_eq!(parse("just a sentence\n").unwrap_err(), ParseError::NoHunks);
+    }
+
+    #[test]
+    fn rejects_a_plain_diff_u_second_file() {
+        // `diff -u a b` output concatenated for two files: no `diff --git`.
+        let patch = "\
+--- old/one.txt\t2026-11-30 10:00:00
++++ new/one.txt\t2026-11-30 10:00:00
+@@ -1,1 +1,1 @@
+-a
++A
+--- old/two.txt\t2026-11-30 10:00:00
++++ new/two.txt\t2026-11-30 10:00:00
+@@ -1,1 +1,1 @@
+-b
++B
+";
+        let err = parse(patch).unwrap_err();
+        assert!(matches!(err, ParseError::MultiFile { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_second_file_is_detected_even_when_the_first_hunk_miscounted() {
+        // The first hunk declares five lines and carries one; the second
+        // file's header must still be a boundary rather than body.
+        let patch = "\
+--- a/one.txt
++++ b/one.txt
+@@ -1,5 +1,5 @@
+-a
++A
+--- a/two.txt
++++ b/two.txt
+@@ -1,1 +1,1 @@
+-b
++B
+";
+        let err = parse(patch).unwrap_err();
+        assert!(matches!(err, ParseError::MultiFile { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_body_that_looks_like_a_file_header_is_still_body() {
+        // Removing a `--` comment and adding another: the two lines look
+        // like a `---`/`+++` pair but no hunk header follows them.
+        let patch = "@@ -1,2 +1,2 @@\n--- old note\n+++ new note\n keep\n";
+        let hunks = parse(patch).unwrap();
+        assert_eq!(hunks[0].lines[0].text, "-- old note");
+        assert_eq!(hunks[0].lines[1].text, "++ new note");
     }
 
     #[test]
