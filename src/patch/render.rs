@@ -116,7 +116,6 @@ pub(crate) fn render(original: &[FileLine<'_>], hunks: &[Hunk], anchors: &[Ancho
                     old_index += 1;
                 }
                 HunkLineKind::Remove => {
-                    quote = track_quote(quote, &line.text);
                     if let Some(&file_index) = mapped.get(&old_index)
                         && file_index >= cursor
                     {
@@ -182,6 +181,9 @@ pub(crate) fn render(original: &[FileLine<'_>], hunks: &[Hunk], anchors: &[Ancho
 struct Shift {
     pad: char,
     delta: isize,
+    /// Deepest indentation, in the patch, that belongs to the moved block.
+    /// Added lines shallower than this are outside it and stay put.
+    min_indent: usize,
 }
 
 /// The indentation move for the hunk's added lines, or `None`.
@@ -192,7 +194,8 @@ struct Shift {
 /// answer is "no uniform shift", so nothing is rewritten.
 fn indent_shift(hunk: &Hunk, anchor: &Anchor, original: &[FileLine<'_>]) -> Option<Shift> {
     let old: Vec<&str> = hunk.old_lines().collect();
-    let mut decided: Option<Shift> = None;
+    let mut decided: Option<(char, isize)> = None;
+    let mut min_indent = usize::MAX;
     for &(old_index, file_index) in &anchor.pairs {
         let patch_line = old[old_index];
         let tokens = score::tokenize(patch_line);
@@ -211,25 +214,35 @@ fn indent_shift(hunk: &Hunk, anchor: &Anchor, original: &[FileLine<'_>]) -> Opti
             return None;
         }
         // Nested lines sit at different depths but move by the same number
-        // of characters; compare the move, not the absolute prefixes.
-        let pad = patch_prefix.chars().next()?;
-        if !patch_prefix.chars().all(|c| c == pad)
-            || !file_prefix.chars().all(|c| c == pad)
-            || patch_prefix.len() == file_prefix.len()
-        {
+        // of characters; compare the move, not the absolute prefixes. The
+        // prefixes only have to grow or shrink by a run of one whitespace
+        // character, so a tab-indented block that gained four spaces still
+        // counts.
+        let (short, long) = if file_prefix.starts_with(patch_prefix) {
+            (patch_prefix, file_prefix)
+        } else if patch_prefix.starts_with(file_prefix) {
+            (file_prefix, patch_prefix)
+        } else {
+            return None;
+        };
+        let added = long.get(short.len()..)?;
+        let pad = added.chars().next()?;
+        if !matches!(pad, ' ' | '\t') || !added.chars().all(|c| c == pad) {
             return None;
         }
-        let shift = Shift {
-            pad,
-            delta: file_prefix.len() as isize - patch_prefix.len() as isize,
-        };
+        let delta = file_prefix.len() as isize - patch_prefix.len() as isize;
+        min_indent = min_indent.min(patch_prefix.len());
         match decided {
-            Some(existing) if existing != shift => return None,
+            Some(existing) if existing != (pad, delta) => return None,
             Some(_) => {}
-            None => decided = Some(shift),
+            None => decided = Some((pad, delta)),
         }
     }
-    decided
+    decided.map(|(pad, delta)| Shift {
+        pad,
+        delta,
+        min_indent,
+    })
 }
 
 /// Track an open triple-quoted Python string across the lines the renderer
@@ -274,25 +287,40 @@ fn rebase<'a>(line: &'a str, shift: Option<&Shift>) -> Cow<'a, str> {
         return Cow::Borrowed(line);
     };
     let indent = leading_whitespace(line);
-    if indent.is_empty() || !indent.chars().all(|c| c == shift.pad) {
+    if indent.len() < shift.min_indent {
+        // Outside the block that moved: a statement the patch adds above or
+        // below it stays where the patch put it.
         return Cow::Borrowed(line);
     }
     if shift.delta >= 0 {
+        // Extend the line's own prefix, so mixed tab/space styles keep their
+        // shape ("\t    " gains four spaces rather than becoming "    \t    ").
         let extra: String = std::iter::repeat_n(shift.pad, shift.delta as usize).collect();
-        Cow::Owned(format!("{extra}{line}"))
+        Cow::Owned(format!("{indent}{extra}{}", &line[indent.len()..]))
     } else {
-        let strip = ((-shift.delta) as usize).min(indent.len());
-        Cow::Owned(line[strip..].to_string())
+        let trailing = indent.len() - indent.trim_end_matches(shift.pad).len();
+        let strip = ((-shift.delta) as usize).min(trailing);
+        let keep = indent.len() - strip;
+        Cow::Owned(format!("{}{}", &line[..keep], &line[indent.len()..]))
     }
 }
 
-/// Update the multi-line-string state, ignoring comment-only lines (a `"""`
-/// inside a comment is prose, not a delimiter).
+/// Update the multi-line-string state.
+///
+/// Inside a literal, `#` is data, so the delimiter is always looked for.
+/// Outside one, a delimiter that only appears after the line's `#` is prose
+/// in a comment, not a string.
 fn track_quote(state: Option<&'static str>, line: &str) -> Option<&'static str> {
-    if score::tokenize(line).comment_only() {
-        return state;
+    match state {
+        Some(_) => multiline_quote(state, line),
+        None => {
+            let code = match line.find('#') {
+                Some(hash) => &line[..hash],
+                None => line,
+            };
+            multiline_quote(None, code)
+        }
     }
-    multiline_quote(state, line)
 }
 
 #[cfg(test)]
@@ -327,22 +355,30 @@ mod tests {
 
     #[test]
     fn rebase_moves_by_the_delta_not_to_a_fixed_prefix() {
-        let deeper = Some(Shift { pad: ' ', delta: 4 });
+        let deeper = Some(Shift {
+            pad: ' ',
+            delta: 4,
+            min_indent: 4,
+        });
         assert_eq!(rebase("    save();", deeper.as_ref()), "        save();");
         // Nested lines move by the same delta, not to the same depth.
         assert_eq!(
             rebase("        body();", deeper.as_ref()),
             "            body();"
         );
-        // A top-level line is not part of the block.
+        // A line added outside the moved block stays where the patch put it.
         assert_eq!(rebase("save();", deeper.as_ref()), "save();");
-        // Tabs are a different indentation style; leave them alone.
-        assert_eq!(rebase("\tsave();", deeper.as_ref()), "\tsave();");
+        // A mixed tab/space prefix keeps its shape and gains the pad.
+        assert_eq!(
+            rebase("\t    save();", deeper.as_ref()),
+            "\t        save();"
+        );
         assert_eq!(rebase("    save();", None), "    save();");
 
         let shallower = Some(Shift {
             pad: ' ',
             delta: -4,
+            min_indent: 8,
         });
         assert_eq!(rebase("        save();", shallower.as_ref()), "    save();");
     }
