@@ -250,7 +250,9 @@ fn indent_shift(hunk: &Hunk, anchor: &Anchor, original: &[FileLine<'_>]) -> Opti
 /// literal is data, not code indentation, and must not be rebased. Rough by design — it only has to be conservative
 /// (skip rebasing) around multi-line strings.
 fn multiline_quote(state: Option<&'static str>, line: &str) -> Option<&'static str> {
-    const DELIMITERS: [&str; 2] = ["\"\"\"", "'''"];
+    // Multi-line delimiters: Python's two triple quotes, and the backtick
+    // that spans lines in JavaScript/TypeScript templates.
+    const DELIMITERS: [&str; 3] = ["\"\"\"", "'''", "`"];
     match state {
         Some(delimiter) => {
             if line.matches(delimiter).count() % 2 == 1 {
@@ -314,8 +316,10 @@ fn track_quote(state: Option<&'static str>, line: &str) -> Option<&'static str> 
     match state {
         Some(_) => multiline_quote(state, line),
         None => {
-            let code = match line.find('#') {
-                Some(hash) => &line[..hash],
+            // The tokenizer knows where the comment starts without being
+            // fooled by a `#` inside a string literal.
+            let code = match score::tokenize(line).comment_at {
+                Some(at) => &line[..at],
                 None => line,
             };
             multiline_quote(None, code)

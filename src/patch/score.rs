@@ -42,6 +42,9 @@ pub(crate) const COMMENT_DRIFT_SIM: f64 = 0.9;
 /// A line reduced to comparable tokens.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LineTokens {
+    /// Byte index where the line's comment starts, when it has one. String
+    /// aware: a `#` or `//` inside a literal is data.
+    pub(crate) comment_at: Option<usize>,
     /// Sorted token hashes of everything outside comments. Sorted so a
     /// multiset intersection is a linear merge, and hashed so a token
     /// comparison is an integer compare.
@@ -71,6 +74,7 @@ const PAIR_WEIGHT: f64 = 0.4;
 pub(crate) fn tokenize(line: &str) -> LineTokens {
     let mut code: Vec<u64> = Vec::new();
     let mut has_comment = false;
+    let mut comment_at: Option<usize> = None;
     let mut i = 0usize;
     let bytes = line.as_bytes();
 
@@ -81,10 +85,12 @@ pub(crate) fn tokenize(line: &str) -> LineTokens {
             c if c.is_whitespace() => i += c.len_utf8(),
             '/' if bytes.get(i + 1) == Some(&b'/') => {
                 has_comment = true;
+                comment_at = Some(i);
                 break;
             }
             '/' if bytes.get(i + 1) == Some(&b'*') => {
                 has_comment = true;
+                comment_at = Some(i);
                 match line[i + 2..].find("*/") {
                     Some(end) => i = i + 2 + end + 2,
                     None => break,
@@ -97,6 +103,7 @@ pub(crate) fn tokenize(line: &str) -> LineTokens {
                 && bytes[..i].last().is_none_or(|b| *b == b' ' || *b == b'\t') =>
             {
                 has_comment = true;
+                comment_at = Some(i);
                 break;
             }
             quote @ ('"' | '\'' | '`') => {
@@ -130,6 +137,7 @@ pub(crate) fn tokenize(line: &str) -> LineTokens {
     code.sort_unstable();
     pairs.sort_unstable();
     LineTokens {
+        comment_at,
         code,
         pairs,
         has_comment,
@@ -300,6 +308,14 @@ mod tests {
         );
         // A decorator or a dict is not a comment.
         assert!(sim("x = {'a': 1}", "x = {'a': 2}") < 1.0);
+    }
+
+    #[test]
+    fn a_hash_inside_a_string_is_not_a_comment() {
+        let line = "value = \"\"\"a#b\"\"\" + tail";
+        let tokens = tokenize(line);
+        assert_eq!(tokens.comment_at, None);
+        assert!(!tokens.comment_only());
     }
 
     #[test]
