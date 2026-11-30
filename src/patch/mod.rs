@@ -169,6 +169,20 @@ pub enum PatchError {
         runner_line: usize,
         margin: f64,
     },
+    /// A hunk deletes a line that is not in the file. The context may
+    /// drift; the line being removed may not — deleting the nearest line
+    /// instead is exactly the silent corruption this engine exists to
+    /// prevent.
+    #[error(
+        "hunk {hunk}/{total}: `{expected}` is not in the file (best match {similarity:.2} at line {line}); refusing to delete a line the patch never saw"
+    )]
+    RemovalMissing {
+        hunk: usize,
+        total: usize,
+        expected: String,
+        similarity: f64,
+        line: usize,
+    },
     /// A hunk's declared position is earlier than the hunk before it.
     #[error(
         "hunk {hunk}/{total} targets line {line}, before hunk {previous_hunk} at line {previous}; hunks must be in file order"
