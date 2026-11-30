@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 
 use super::anchor::Anchor;
 use super::parse::{Hunk, HunkLineKind};
+use super::score;
 
 /// One line of the original file: content without the ending, and the
 /// ending exactly as it was (`"\n"`, `"\r\n"`, or `""` for a final line
@@ -81,6 +82,7 @@ pub(crate) fn render(original: &[FileLine<'_>], hunks: &[Hunk], anchors: &[Ancho
 
     for (hunk, anchor) in hunks.iter().zip(anchors) {
         let shift = indent_shift(hunk, anchor, original);
+        let mut quote: Option<&'static str> = None;
         while cursor < anchor.start && cursor < original.len() {
             out.push((Cow::Borrowed(original[cursor].0), original[cursor].1));
             last_is_added = false;
@@ -125,7 +127,13 @@ pub(crate) fn render(original: &[FileLine<'_>], hunks: &[Hunk], anchors: &[Ancho
                     old_index += 1;
                 }
                 HunkLineKind::Add => {
-                    out.push((rebase(&line.text, shift.as_ref()), newline));
+                    let text = if quote.is_some() {
+                        Cow::Borrowed(line.text.as_str())
+                    } else {
+                        rebase(&line.text, shift.as_ref())
+                    };
+                    quote = multiline_quote(quote, &line.text);
+                    out.push((text, newline));
                     last_is_added = true;
                 }
             }
@@ -168,26 +176,76 @@ pub(crate) fn render(original: &[FileLine<'_>], hunks: &[Hunk], anchors: &[Ancho
 
 /// `(patch prefix, file prefix)` when the hunk's added lines have to move
 /// to a different indentation level to stay inside their context.
+///
+/// Only *code* lines may decide the shift. A comment that someone moved
+/// into an `if` says nothing about where the code block lives, and blank
+/// lines say even less. If two code lines imply different shifts, the
+/// answer is "no uniform shift", so nothing is rewritten.
 fn indent_shift(
     hunk: &Hunk,
     anchor: &Anchor,
     original: &[FileLine<'_>],
 ) -> Option<(String, String)> {
     let old: Vec<&str> = hunk.old_lines().collect();
+    let mut decided: Option<(String, String)> = None;
     for &(old_index, file_index) in &anchor.pairs {
-        let patch_prefix = leading_whitespace(old[old_index]);
+        let patch_line = old[old_index];
+        let tokens = score::tokenize(patch_line);
+        if tokens.comment_only() || patch_line.trim().is_empty() {
+            continue;
+        }
+        let patch_prefix = leading_whitespace(patch_line);
         if patch_prefix.is_empty() {
+            // A top-level line: it neither moved nor proves anything.
             continue;
         }
         let file_prefix = leading_whitespace(original[file_index].0);
-        if patch_prefix != file_prefix {
-            return Some((patch_prefix.to_string(), file_prefix.to_string()));
+        if patch_prefix == file_prefix {
+            // This code line is exactly where it was, so the block did not
+            // move and there is nothing to rebase.
+            return None;
         }
-        // The first indented line decides; a later, deeper line is nested
-        // *within* the block, not a shift of it.
-        return None;
+        let shift = (patch_prefix.to_string(), file_prefix.to_string());
+        match &decided {
+            Some(existing) if existing != &shift => return None,
+            Some(_) => {}
+            None => decided = Some(shift),
+        }
     }
-    None
+    decided
+}
+
+/// Track an open triple-quoted Python string while writing added lines: the
+/// leading whitespace inside a literal is data, not code indentation, and
+/// must not be rebased. Rough by design — it only has to be conservative
+/// (skip rebasing) around multi-line strings.
+fn multiline_quote(state: Option<&'static str>, line: &str) -> Option<&'static str> {
+    const DELIMITERS: [&str; 2] = ["\"\"\"", "'''"];
+    match state {
+        Some(delimiter) => {
+            if line.matches(delimiter).count() % 2 == 1 {
+                None
+            } else {
+                Some(delimiter)
+            }
+        }
+        None => {
+            let mut first: Option<(usize, &'static str)> = None;
+            for delimiter in DELIMITERS {
+                if let Some(at) = line.find(delimiter)
+                    && first.is_none_or(|(earliest, _)| at < earliest)
+                {
+                    first = Some((at, delimiter));
+                }
+            }
+            let (_, delimiter) = first?;
+            if line.matches(delimiter).count() % 2 == 1 {
+                Some(delimiter)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn leading_whitespace(line: &str) -> &str {

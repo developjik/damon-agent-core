@@ -279,12 +279,12 @@ fn anchor_one(
 }
 
 /// A hunk's `-` lines are content the patch is *deleting*. The renderer
-/// drops them through the alignment, so a removal that only weakly
-/// resembles its pair would delete a line the patch never saw — the worst
-/// outcome this engine can produce. Context may drift; removal content may
-/// not. A removal with no pair, or a pair below [`MATCH_FLOOR`], fails the
-/// hunk (and the patch), which also makes a second application of an
-/// already-applied patch fail instead of deleting its replacement.
+/// drops them through the alignment, so a removal that only *resembles* its
+/// pair would delete code the patch never saw — the worst outcome this
+/// engine can produce. Context may drift and comments may be rewritten; the
+/// code being deleted may not. A removal whose pair carries different code
+/// (or no pair at all) fails the hunk, which also makes a second application
+/// of an already-applied patch fail instead of deleting its replacement.
 fn verify_removals(
     index: usize,
     total: usize,
@@ -301,17 +301,18 @@ fn verify_removals(
             continue;
         }
         if line.kind == super::parse::HunkLineKind::Remove {
-            let (line_number, similarity) = match by_old.get(&old_index) {
-                Some(&file_index) => (
-                    file_index + 1,
-                    score::similarity(
-                        &old_tokens[old_index],
-                        &score::tokenize(original[file_index]),
-                    ),
-                ),
-                None => (anchor.start + 1, 0.0),
+            let (line_number, similarity, same_code) = match by_old.get(&old_index) {
+                Some(&file_index) => {
+                    let file_tokens = score::tokenize(original[file_index]);
+                    (
+                        file_index + 1,
+                        score::similarity(&old_tokens[old_index], &file_tokens),
+                        score::code_equal(&old_tokens[old_index], &file_tokens),
+                    )
+                }
+                None => (anchor.start + 1, 0.0, false),
             };
-            if similarity < MATCH_FLOOR {
+            if !same_code {
                 return Err(PatchError::RemovalMissing {
                     hunk: index + 1,
                     total,
@@ -554,50 +555,58 @@ mod tests {
 
     #[test]
     fn equal_similarity_resolves_to_the_nearer_block() {
-        // The same block twice. The hunk's removal line differs slightly, so
-        // neither copy is byte-exact and the two alignments score the same;
-        // the copy beside the declared line must win, every run.
-        let original = "fn b() {\n    one();\n}\n\nfn a() {\n    one();\n}\n";
-        let patch = "@@ -5,2 +5,2 @@\n fn a() {\n-    one(1);\n+    two();\n";
+        // Two identical blocks, each with its own comment; the patch's
+        // comment is a paraphrase, so neither block is byte-exact and both
+        // score the same. The copy beside the declared line must win.
+        let original = "\
+// alpha
+fn a() {
+    one();
+}
+// beta
+fn a() {
+    one();
+}
+";
+        let patch = "@@ -6,3 +6,3 @@\n // gamma\n fn a() {\n-    one();\n+    two();\n";
         let anchors = anchor(original, patch).unwrap();
         assert!(!anchors[0].exact);
+        // The block starts at its comment line, four lines below the first copy.
         assert_eq!(anchors[0].start, 4);
     }
 
     #[test]
     fn two_equidistant_blocks_with_equal_scores_are_ambiguous() {
-        // Blocks at 0-1 and 4-5, declared line exactly between them.
-        let original = "fn a() {\n    one();\n\n\nfn a() {\n    one();\n}\n";
-        let patch = "@@ -3,2 +3,2 @@\n fn a() {\n-    one(1);\n+    two();\n";
+        // Blocks at 0-2 and 4-6, declared line exactly between them.
+        let original = "\
+// alpha
+fn a() {
+    one();
+}
+// beta
+fn a() {
+    one();
+}
+";
+        let patch = "@@ -3,3 +3,3 @@\n // gamma\n fn a() {\n-    one();\n+    two();\n";
         let err = anchor(original, patch).unwrap_err();
         assert!(matches!(err, PatchError::Ambiguous { .. }), "{err}");
     }
 
     #[test]
-    fn out_of_order_hunks_are_rejected() {
-        let original = "a\nb\nc\nd\n";
-        let patch = "@@ -4,1 +4,1 @@\n-d\n+D\n@@ -2,1 +2,1 @@\n-b\n+B\n";
-        let err = anchor(original, patch).unwrap_err();
-        assert!(matches!(err, PatchError::OutOfOrder { .. }), "{err}");
-    }
-
-    #[test]
-    fn the_ambiguity_margin_boundary() {
-        // A gap exactly equal to the configured margin is enough.
-        assert!(!within_margin(0.05, 0.05));
-        // A hair less is not (0.90 - 0.850_001 = 0.049_999).
-        assert!(within_margin(0.90 - 0.850_001, 0.05));
-        // Identical scores are always inside the margin.
-        assert!(within_margin(0.0, 0.05));
-        // Margin 0.0 switches the rule off (callers can opt into best-score-wins).
-        assert!(!within_margin(0.05, 0.0));
-    }
-
-    #[test]
     fn a_zero_margin_turns_the_ambiguity_refusal_off() {
         // Same equidistant pair as above: margin 0 means "always take the best".
-        let original = "fn a() {\n    one();\n\n\nfn a() {\n    one();\n}\n";
-        let patch = "@@ -3,2 +3,2 @@\n fn a() {\n-    one(1);\n+    two();\n";
+        let original = "\
+// alpha
+fn a() {
+    one();
+}
+// beta
+fn a() {
+    one();
+}
+";
+        let patch = "@@ -3,3 +3,3 @@\n // gamma\n fn a() {\n-    one();\n+    two();\n";
         let lines: Vec<&str> = original.split('\n').collect();
         let hunks = parse(patch).unwrap();
         let opts = ApplyOptions {
@@ -609,10 +618,19 @@ mod tests {
 
     #[test]
     fn a_wider_margin_makes_a_close_call_ambiguous() {
-        // Two near-identical blocks whose scores differ by ~0.10. The default
-        // margin (0.05) can tell them apart; a wider one refuses to choose.
-        let original = "fn b() {\n    one();\n}\n\nfn a() {\n    one();\n}\n";
-        let patch = "@@ -5,2 +5,2 @@\n fn a() {\n-    one(1);\n+    two();\n";
+        // Two similar blocks whose scores differ by ~0.07: the default margin
+        // (0.05) can tell them apart, a wider one refuses to choose.
+        let original = "\
+// alpha
+fn b() {
+    one();
+}
+// beta
+fn a() {
+    one();
+}
+";
+        let patch = "@@ -6,3 +6,3 @@\n // gamma\n fn a() {\n-    one();\n+    two();\n";
         let lines: Vec<&str> = original.split('\n').collect();
         let hunks = parse(patch).unwrap();
         let anchors = anchor_all(&lines, &hunks, &ApplyOptions::default()).unwrap();

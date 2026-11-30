@@ -144,6 +144,14 @@ fn pair_hash(first: u64, second: u64) -> u64 {
     hasher.finish()
 }
 
+/// Do two lines carry the same code? Comments and whitespace are already
+/// excluded from the token multiset, so this is the bar a *removal* has to
+/// clear: the line the patch deletes must still be that line, even if its
+/// comment was reworded or its indentation changed.
+pub(crate) fn code_equal(a: &LineTokens, b: &LineTokens) -> bool {
+    a.code == b.code
+}
+
 /// Token-level Dice coefficient between two lines, 0.0–1.0.
 pub(crate) fn similarity(a: &LineTokens, b: &LineTokens) -> f64 {
     if a.blank || b.blank {

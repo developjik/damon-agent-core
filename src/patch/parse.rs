@@ -166,7 +166,14 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Hunk>, ParseError> {
         // boundary — a body line pair (`-­- x` / `+++ y` for a `--` comment)
         // is never followed by a hunk header without that header belonging
         // to a new file.
-        if line.starts_with("--- ")
+        // ...but only once the current hunk has taken everything its header
+        // declared: `diff -U0` of a one-file change can end a hunk whose
+        // whole body is `--- old note` / `+++ new note`, with the file's next
+        // `@@` right after it.
+        let hunk_complete =
+            hunk.old_count() == hunk.declared_old && hunk.new_count() == hunk.declared_new;
+        if hunk_complete
+            && line.starts_with("--- ")
             && raw
                 .get(index + 1)
                 .is_some_and(|next| next.starts_with("+++ "))
@@ -365,9 +372,32 @@ index 1111111..2222222 100644
     }
 
     #[test]
-    fn a_marker_followed_by_another_line_is_not_the_eof_marker() {
-        let hunks = parse("@@ -1,2 +1,2 @@\n-a\n+b\n c\n\\ No newline at end of file\n").unwrap();
-        assert!(hunks[0].new_no_newline);
+    fn a_marker_followed_by_another_line_stops_claiming_the_result_side() {
+        let hunks = parse("@@ -1,2 +1,2 @@\n-a\n+b\n\\ No newline at end of file\n c\n").unwrap();
+        // The marker described `+b`; the hunk does not end there, so neither
+        // side's tail has a claim.
+        assert!(!hunks[0].new_no_newline);
+        assert!(!hunks[0].old_no_newline);
+    }
+
+    #[test]
+    fn a_diff_u_zero_hunk_that_looks_like_a_header_is_still_body() {
+        // One file: line 1 is `-- old note` → `++ new note`, line 3 changes.
+        // The first hunk's whole body is the `---`/`+++`-looking pair.
+        let patch = "\
+--- notes.txt
++++ notes.txt
+@@ -1 +1 @@
+--- old note
++++ new note
+@@ -3 +3 @@
+-old value
++new value
+";
+        let hunks = parse(patch).unwrap();
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].lines[0].text, "-- old note");
+        assert_eq!(hunks[0].lines[1].text, "++ new note");
     }
 
     #[test]

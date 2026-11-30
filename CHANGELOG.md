@@ -24,10 +24,12 @@
   bag-of-tokens Dice score blended with adjacent token pairs keeps
   `end - start` from passing as `start - end`.
 - A hunk's `-` lines are held to a stricter rule than its context: the
-  context may drift, the line being **removed must be in the file**. A
-  removal with no trustworthy pair fails as `RemovalMissing` instead of
-  deleting the nearest line — and a second application of an applied patch
-  therefore fails instead of removing its replacement.
+  context may drift, but the line being **removed must still carry that
+  code in the file**. Comments and indentation may differ; the tokens may
+  not. A removal whose pair carries different code (or has no pair) fails
+  as `RemovalMissing` instead of deleting the nearest line — and a second
+  application of an applied patch therefore fails instead of removing its
+  replacement.
 - Two rules turn a score into a decision. An **equal-similarity tie
   resolves to the anchor nearest the declared line** (a distance tie-break
   — similarity always decides first, so the tie-break cannot outrank a
@@ -46,8 +48,9 @@
   removed line means the patch is *adding* the newline back. An empty file
   gets the newline a normal patch implies, and an added line follows its
   block when the block moved deeper (the indentation shift comes from the
-  first indented matched line), so a Python statement that moved into an
-  `if` stays inside it.
+  matched code lines, all of which must agree), so a Python statement that
+  moved into an `if` stays inside it — while a moved *comment* does not drag
+  code with it and the inside of a triple-quoted string is left alone.
 - **Shadow validation** parses the whole post-patch file and returns
   `ERROR`/`MISSING` nodes as positioned diagnostics (`line:col: unexpected
   …`) with the patch rejected, so broken code never reaches the disk and

@@ -419,6 +419,45 @@ fn a_python_statement_that_moved_into_a_block_keeps_the_blocks_indent() {
 }
 
 #[test]
+fn a_moved_comment_does_not_rebase_the_code_beside_it() {
+    // The comment moved into the `if`; the call did not. Rebasing the
+    // replacement on the comment's indentation would make it conditional.
+    let dir = temp_dir("python-comment-shift");
+    let body = "def save(enabled):\n    if enabled:\n        # save the result\n    store()\n";
+    let path = write(&dir, "tool.py", body);
+    let patch = "@@ -1,2 +1,2 @@\n # save the result\n-    store()\n+    persist()\n";
+    let report = apply(&path, patch).unwrap();
+    assert_eq!(report.syntax, SyntaxCheck::Clean("python"));
+    assert_eq!(
+        contents(&path),
+        "def save(enabled):\n    if enabled:\n        # save the result\n    persist()\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_multiline_string_value_is_not_reindented() {
+    // The call moves into the `if`; the string's own line breaks are data.
+    let dir = temp_dir("python-multiline");
+    let body = "def save(enabled):\n    if enabled:\n        store()\n";
+    let path = write(&dir, "tool.py", body);
+    let patch = "\
+@@ -1,2 +1,2 @@
+ def save(enabled):
+-    store()
++    store(\"\"\"first
++    second\"\"\")
+";
+    let report = apply(&path, patch).unwrap();
+    assert_eq!(report.syntax, SyntaxCheck::Clean("python"));
+    assert_eq!(
+        contents(&path),
+        "def save(enabled):\n    if enabled:\n        store(\"\"\"first\n    second\"\"\")\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_plain_diff_u_multi_file_patch_is_refused() {
     let dir = temp_dir("multi-file-u");
     let body = "a\nb\n";

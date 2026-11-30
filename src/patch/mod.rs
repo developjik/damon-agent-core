@@ -174,7 +174,7 @@ pub enum PatchError {
     /// instead is exactly the silent corruption this engine exists to
     /// prevent.
     #[error(
-        "hunk {hunk}/{total}: `{expected}` is not in the file (best match {similarity:.2} at line {line}); refusing to delete a line the patch never saw"
+        "hunk {hunk}/{total}: the line to remove differs from the file (closest {similarity:.2} at line {line}): `{expected}` — only comments and whitespace may differ on a deleted line"
     )]
     RemovalMissing {
         hunk: usize,
@@ -433,8 +433,10 @@ mod tests {
 
     #[test]
     fn a_fuzzy_anchor_is_reported_and_warned() {
-        let original = "// top\nfn main() {\n    let a = 1;\n}\n";
-        let patch = "@@ -9,2 +9,2 @@\n fn main() {\n-    let a = 2;\n+    let a = 3;\n";
+        // Declared at line 9, actually at line 3; the deleted line is really
+        // there, only a comment above it is new.
+        let original = "fn main() {\n    // added later\n    let a = 1;\n}\n";
+        let patch = "@@ -9,2 +9,2 @@\n fn main() {\n-    let a = 1;\n+    let a = 3;\n";
         let out = render(original, patch).unwrap();
         assert!(!out.report.hunks[0].exact);
         assert!(

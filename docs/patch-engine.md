@@ -50,11 +50,13 @@ adjacent token pairs, so `end - start` and `start - end` are similar but
 not identical.
 
 A hunk's `-` lines are treated differently from its context: the context
-may drift, but the line being **removed must be in the file**. A removal
-with no trustworthy pair fails as `PatchError::RemovalMissing` instead of
-deleting the nearest line — that silent corruption is the one outcome
-worse than a rejected patch (and it makes re-applying an applied patch
-fail instead of removing its replacement).
+may drift, but the line being **removed must still carry that code in the
+file**. Comments and indentation may differ; the tokens may not. A
+removal whose pair has different code, or no pair at all, fails as
+`PatchError::RemovalMissing` instead of deleting the nearest line — that
+silent corruption is the one outcome worse than a rejected patch (and it
+makes re-applying an applied patch fail instead of removing its
+replacement).
 
 Two rules turn scores into a decision:
 
@@ -93,8 +95,11 @@ Consequences worth knowing:
   result side it means "no newline", on the removed side it means the
   patch is *adding* the missing newline back.
 - An added line follows its block when the block moved deeper: the
-  indentation shift is taken from the first indented line the hunk
-  matched, so a Python statement that moved into an `if` stays inside it.
+  indentation shift is taken from the matched *code* lines only (a comment
+  that moved says nothing about the block), must be the same for every one
+  of them, and is applied only when the patch's own prefix is a prefix of
+  the replacement line. Lines inside an open triple-quoted string are left
+  alone — that whitespace is data, not indentation.
 - An empty file gets the newline a normal patch implies (`+hello` means
   `hello\n`), rather than inheriting a "no trailing newline" shape it
   never had.
@@ -166,7 +171,7 @@ All variants of `PatchError` mean the file on disk is unchanged.
 |---|---|
 | `Parse` | not one file's unified diff (no hunk, broken header, garbage body line, second file — `diff --git` or a `---`/`+++` pair followed by `@@`) |
 | `NotAnchored` | no candidate reached the threshold (reports best score, line, distance) |
-| `RemovalMissing` | a `-` line is not in the file — the patch would delete content it never saw |
+| `RemovalMissing` | a `-` line's code is not in the file — the patch would delete content it never saw |
 | `Ambiguous` | the best two anchors are within the margin |
 | `OutOfOrder` | hunks are not in file order |
 | `Syntax` | the shadow file did not parse (`diagnostics()` returns them) |
