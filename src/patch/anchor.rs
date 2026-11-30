@@ -14,9 +14,12 @@
 //! 3. **Fuzzy similarity** — a token-level alignment of the hunk's
 //!    pre-patch lines against a window around the declared line.
 //!
-//! Fuzzy ranking applies a small **distance penalty**: equal-scoring
-//! anchors resolve to the one nearest the declared line, which makes the
-//! outcome reproducible instead of dependent on scan order. And a single
+//! Fuzzy ranking puts a small **distance penalty** on equal scores: the
+//! anchor nearest the declared line wins a tie, which makes the outcome
+//! reproducible instead of dependent on scan order. It is a tie-break,
+//! not a score adjustment — a distance cost subtracted from the score
+//! could outrank a genuinely better target, so similarity always decides
+//! first. And a single
 //! threshold is not enough to prevent a wrong-but-plausible anchor, so
 //! the best anchor must also beat the runner-up by `ambiguity_margin`.
 //! When two anchors are too close to call, the patch fails as
@@ -45,12 +48,6 @@ const MISMATCH_PENALTY: f64 = -0.50;
 
 /// At or above this line similarity, an aligned pair counts as evidence.
 const MATCH_FLOOR: f64 = 0.50;
-
-/// How much of the score one line of distance from the declared position
-/// can cost, and the cap. The penalty only breaks ties between
-/// equal-similarity anchors; it never overrides a real similarity gap.
-const DISTANCE_PENALTY_PER_LINE: f64 = 0.0005;
-const MAX_DISTANCE_PENALTY: f64 = 0.05;
 
 /// Float slack for "these two scores are the same".
 const TIE_EPSILON: f64 = 1e-9;
@@ -105,7 +102,9 @@ pub(crate) fn anchor_all(
             });
         }
         previous_start = nominal;
-        let anchor = anchor_one(index, total, &old, original, &tokens, nominal, floor, opts)?;
+        let anchor = anchor_one(
+            index, total, hunk, &old, original, &tokens, nominal, floor, opts,
+        )?;
         floor = anchor.end.max(floor);
         anchors.push(anchor);
     }
@@ -116,6 +115,7 @@ pub(crate) fn anchor_all(
 fn anchor_one(
     index: usize,
     total: usize,
+    hunk: &Hunk,
     old: &[&str],
     original: &[&str],
     tokens: &[LineTokens],
@@ -136,13 +136,26 @@ fn anchor_one(
         });
     }
 
-    let (lo, hi) = search_bounds(
+    let Some((lo, hi)) = search_bounds(
         nominal,
         old.len(),
         original.len(),
         floor,
         opts.search_window,
-    );
+    ) else {
+        // No legal start: every line the declared position allows has
+        // already been consumed by an earlier hunk, or the file is shorter
+        // than the block. Never search backward into a previous hunk.
+        return Err(PatchError::NotAnchored {
+            hunk: index + 1,
+            total,
+            best: 0.0,
+            line: nominal.min(original.len()) + 1,
+            distance: 0,
+            nominal: nominal + 1,
+            threshold: opts.similarity_threshold,
+        });
+    };
 
     // Pass 1: byte-exact block.
     let mut exact_matches: Vec<usize> = Vec::new();
@@ -158,13 +171,15 @@ fn anchor_one(
     }
     if !exact_matches.is_empty() {
         let chosen = choose_exact(&exact_matches, nominal, index, total, opts)?;
-        return Ok(Anchor {
+        let anchor = Anchor {
             start: chosen,
             end: chosen + old.len(),
             pairs: (0..old.len()).map(|i| (i, chosen + i)).collect(),
             exact: true,
             similarity: 1.0,
-        });
+        };
+        verify_removals(index, total, hunk, old, original, &anchor)?;
+        return Ok(anchor);
     }
 
     // Pass 2: fuzzy alignment over a window around the declared line.
@@ -235,12 +250,11 @@ fn anchor_one(
         .skip(1)
         .find(|c| c.end <= best.start || c.start >= best.end)
     {
-        let same_score = best.similarity - runner.similarity <= TIE_EPSILON;
+        let gap = (best.similarity - runner.similarity).abs();
+        let same_score = gap <= TIE_EPSILON;
         let distance_decides =
             same_score && best.start.abs_diff(nominal) < runner.start.abs_diff(nominal);
-        if !distance_decides
-            && within_margin(best.similarity, runner.similarity, opts.ambiguity_margin)
-        {
+        if !distance_decides && within_margin(gap, opts.ambiguity_margin) {
             return Err(PatchError::Ambiguous {
                 hunk: index + 1,
                 total,
@@ -253,13 +267,63 @@ fn anchor_one(
         }
     }
 
-    Ok(Anchor {
+    let anchor = Anchor {
         start: best.start,
         end: best.end,
         pairs: best.pairs.clone(),
         exact: false,
         similarity: best.similarity,
-    })
+    };
+    verify_removals(index, total, hunk, old, original, &anchor)?;
+    Ok(anchor)
+}
+
+/// A hunk's `-` lines are content the patch is *deleting*. The renderer
+/// drops them through the alignment, so a removal that only weakly
+/// resembles its pair would delete a line the patch never saw — the worst
+/// outcome this engine can produce. Context may drift; removal content may
+/// not. A removal with no pair, or a pair below [`MATCH_FLOOR`], fails the
+/// hunk (and the patch), which also makes a second application of an
+/// already-applied patch fail instead of deleting its replacement.
+fn verify_removals(
+    index: usize,
+    total: usize,
+    hunk: &Hunk,
+    old: &[&str],
+    original: &[&str],
+    anchor: &Anchor,
+) -> Result<(), PatchError> {
+    let by_old: BTreeMap<usize, usize> = anchor.pairs.iter().copied().collect();
+    let old_tokens: Vec<LineTokens> = old.iter().map(|l| score::tokenize(l)).collect();
+    let mut old_index = 0usize;
+    for line in &hunk.lines {
+        if line.kind == super::parse::HunkLineKind::Add {
+            continue;
+        }
+        if line.kind == super::parse::HunkLineKind::Remove {
+            let (line_number, similarity) = match by_old.get(&old_index) {
+                Some(&file_index) => (
+                    file_index + 1,
+                    score::similarity(
+                        &old_tokens[old_index],
+                        &score::tokenize(original[file_index]),
+                    ),
+                ),
+                None => (anchor.start + 1, 0.0),
+            };
+            if similarity < MATCH_FLOOR {
+                return Err(PatchError::RemovalMissing {
+                    hunk: index + 1,
+                    total,
+                    expected: line.text.trim().to_string(),
+                    similarity,
+                    line: line_number,
+                });
+            }
+        }
+        old_index += 1;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -270,54 +334,62 @@ struct Candidate {
     pairs: Vec<(usize, usize)>,
 }
 
-/// Order candidates best-first: similarity, then the distance penalty
+/// Order candidates best-first: similarity, then the distance tie-break
 /// (nearer the declared line wins an equal-similarity tie), then file
 /// order so the result never depends on map iteration order.
+///
+/// The distance term is a tie-break, not a score adjustment: subtracting
+/// it from the score would let a 0.04-worse candidate 100 lines away
+/// outrank the true target, and the ambiguity check would then see its
+/// own inverted ranking as a near-tie.
 fn rank(candidates: &mut [Candidate], nominal: usize) {
     candidates.sort_by(|a, b| {
-        let a_rank = a.similarity - distance_penalty(a.start.abs_diff(nominal));
-        let b_rank = b.similarity - distance_penalty(b.start.abs_diff(nominal));
-        b_rank
-            .total_cmp(&a_rank)
+        b.similarity
+            .total_cmp(&a.similarity)
             .then(a.start.abs_diff(nominal).cmp(&b.start.abs_diff(nominal)))
             .then(a.start.cmp(&b.start))
     });
 }
 
-fn distance_penalty(lines: usize) -> f64 {
-    (lines as f64 * DISTANCE_PENALTY_PER_LINE).min(MAX_DISTANCE_PENALTY)
-}
-
 /// The margin rule: a runner-up within `margin` of the best anchor makes
 /// the patch ambiguous. Exactly the configured gap is still distinguishable;
 /// a configured `0.0` switches the rule off, which is how a caller opts
-/// into "take the best score even when it is a coin flip". Kept as its own
-/// function so the boundary can be pinned by a unit test instead of only
-/// showing up as a hand-built file that happens to score a certain way.
-fn within_margin(best: f64, runner_up: f64, margin: f64) -> bool {
-    best - runner_up < margin
+/// into "take the best score even when it is a coin flip" — for fuzzy
+/// anchors only, since two byte-exact blocks at the same distance are still
+/// two edits and are still refused. Kept as its own function so the
+/// boundary can be pinned by a unit test instead of only showing up as a
+/// hand-built file that happens to score a certain way.
+fn within_margin(gap: f64, margin: f64) -> bool {
+    gap < margin
 }
 
-/// The inclusive range of candidate start lines to test.
+/// The inclusive range of candidate start lines to test. `None` when the
+/// window, the file and the previous hunk's end do not intersect: there is
+/// no legal start, and searching backward into the previous hunk would let
+/// two hunks edit the same lines.
 fn search_bounds(
     nominal: usize,
     len: usize,
     file_len: usize,
     floor: usize,
     window: Option<usize>,
-) -> (usize, usize) {
-    let last_start = file_len.saturating_sub(len);
+) -> Option<(usize, usize)> {
+    if file_len < len {
+        // The block cannot fit: its removal lines are content that must be
+        // *in* the file, so a file shorter than the hunk has no anchor.
+        return None;
+    }
+    let last_start = file_len - len;
     let hi = match window {
-        Some(w) => (nominal + w).min(last_start),
+        Some(w) => nominal.saturating_add(w).min(last_start),
         None => last_start,
     };
     let lo = match window {
         Some(w) => nominal.saturating_sub(w),
         None => 0,
     }
-    .max(floor)
-    .min(hi);
-    (lo, hi.max(lo))
+    .max(floor);
+    (lo <= hi).then_some((lo, hi))
 }
 
 /// Pick between several byte-exact matches: the declared line if it is
@@ -512,13 +584,13 @@ mod tests {
     #[test]
     fn the_ambiguity_margin_boundary() {
         // A gap exactly equal to the configured margin is enough.
-        assert!(!within_margin(0.90, 0.85, 0.05));
-        // A hair less is not.
-        assert!(within_margin(0.90, 0.850_001, 0.05));
+        assert!(!within_margin(0.05, 0.05));
+        // A hair less is not (0.90 - 0.850_001 = 0.049_999).
+        assert!(within_margin(0.90 - 0.850_001, 0.05));
         // Identical scores are always inside the margin.
-        assert!(within_margin(0.90, 0.90, 0.05));
+        assert!(within_margin(0.0, 0.05));
         // Margin 0.0 switches the rule off (callers can opt into best-score-wins).
-        assert!(!within_margin(0.90, 0.85, 0.0));
+        assert!(!within_margin(0.05, 0.0));
     }
 
     #[test]
@@ -556,9 +628,39 @@ mod tests {
 
     #[test]
     fn search_bounds_stay_inside_the_file() {
-        assert_eq!(search_bounds(0, 3, 10, 0, Some(5)), (0, 5));
-        assert_eq!(search_bounds(9, 3, 10, 0, Some(5)), (4, 7));
-        assert_eq!(search_bounds(2, 3, 10, 5, Some(5)), (5, 7));
-        assert_eq!(search_bounds(2, 3, 10, 0, None), (0, 7));
+        assert_eq!(search_bounds(0, 3, 10, 0, Some(5)), Some((0, 5)));
+        assert_eq!(search_bounds(9, 3, 10, 0, Some(5)), Some((4, 7)));
+        assert_eq!(search_bounds(2, 3, 10, 5, Some(5)), Some((5, 7)));
+        assert_eq!(search_bounds(2, 3, 10, 0, None), Some((0, 7)));
+    }
+
+    #[test]
+    fn search_bounds_refuse_to_search_backward_into_the_previous_hunk() {
+        // The previous hunk ended at line 7; this hunk's whole window is
+        // above that, so there is no legal start at all.
+        assert_eq!(search_bounds(2, 2, 10, 7, Some(3)), None);
+        // A file shorter than the block has no start either.
+        assert_eq!(search_bounds(0, 5, 3, 0, None), None);
+    }
+
+    #[test]
+    fn a_second_hunk_never_reuses_the_lines_the_first_one_took() {
+        // `alpha` exists once; two hunks both want it.
+        let original = "alpha\nbeta\ngamma\n";
+        let patch = "@@ -1,1 +1,1 @@\n-alpha\n+A\n@@ -1,1 +1,1 @@\n-alpha\n+B\n";
+        let err = anchor(original, patch).unwrap_err();
+        assert!(matches!(err, PatchError::NotAnchored { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_removal_that_is_not_in_the_file_is_refused() {
+        // Enough surrounding context to pass the threshold; only the line the
+        // patch deletes was replaced. Dropping the nearest line would delete
+        // content the patch never saw.
+        let original =
+            "keep one\nkeep two\nkeep three\nnew-setting = 2\nkeep five\nkeep six\nkeep seven\n";
+        let patch = "@@ -1,7 +1,7 @@\n keep one\n keep two\n keep three\n-obsolete = 1\n+obsolete = 3\n keep five\n keep six\n keep seven\n";
+        let err = anchor(original, patch).unwrap_err();
+        assert!(matches!(err, PatchError::RemovalMissing { .. }), "{err}");
     }
 }
