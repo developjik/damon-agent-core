@@ -111,6 +111,7 @@ agent CLI subprocess (stream-json / NDJSON / HTTP+SSE)
 | `src/prompts.rs` | 프롬프트 라이브러리(`<workspace>/.damon/prompts/`, `<data_dir>/prompts/`) | scope별 목록/CRUD |
 | `src/skills_hub/` | 스킬 패키지 매니저: discovery·fetch·install lifecycle·target roots | `TargetRoot`, `InstalledSkill`, `HubError`, `ScanRoots` |
 | `src/worktree.rs` | git worktree 워크스페이스 — "PR 하나당 격리 워크스페이스 하나" | `WorktreeInfo`, `CreateArgs`, `CreateOutcome`, `PrPreview` |
+| `src/patch/` | 퍼지 패치 엔진: unified diff 파싱 → hunk 앵커링 → 섀도 렌더 → Tree-sitter 검증 → 원자적 1회 쓰기 | `apply_patch_file`, `render_patch`, `ApplyOptions`, `PatchError` |
 | `src/file_index.rs` | gitignore-aware 워크스페이스 파일 인덱스(`@path` 멘션용) | `ignore` walker 기반 인덱서 |
 | `src/history_scan.rs` | 네이티브 세션 스캐너 — 발견된 외부 세션에 bookmark row 생성 | rescan 루프 (`session.rescan` 백엔드) |
 | `src/mcp_inventory.rs` | 각 CLI의 네이티브 MCP 설정 인벤토리 + 연결 probe | `sources_for` |

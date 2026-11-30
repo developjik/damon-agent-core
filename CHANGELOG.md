@@ -2,6 +2,71 @@
 
 ## Unreleased
 
+### Added — resilient fuzzy patch engine with Tree-sitter pre-validation (#31)
+
+- `src/patch/` applies an agent-emitted unified diff to one file through
+  four stages that never touch the disk until all of them pass: parse,
+  anchor every hunk, render a shadow file, parse the shadow file with
+  Tree-sitter. Only then does one atomic write happen (temp file + rename
+  in the same directory), so a failure at any point leaves the file
+  byte-identical to what it was — there is no rollback path because there
+  is no partial state.
+- **Anchoring** survives the two drifts that make `git apply` unusable in
+  an agent loop. Line numbers that moved are recovered from context; a
+  hunk whose context differs only in comments or whitespace still applies.
+  Three passes run strongest-evidence-first: a byte-exact block (at the
+  declared line, or a single match within the search window) outranks
+  everything, a pure insertion anchors on its line number, and the rest
+  are scored by token-level similarity — indentation, whitespace runs and
+  comment tails do not count, two comment-only lines compare at 0.9, but a
+  changed *code* token does lower the score, and a comment never stands in
+  for a code line.
+- Two rules turn a score into a decision. An **equal-similarity tie
+  resolves to the anchor nearest the declared line** (a distance penalty),
+  so the same patch always lands the same way instead of depending on scan
+  order. And the best anchor must beat the next non-overlapping one by
+  `ambiguity_margin`, or the patch fails as `ambiguous` — a patch applied
+  to the wrong place costs far more than one rejected. Exactly the
+  configured margin is still distinguishable, and `margin: 0.0` opts out.
+- **Rendering writes context from the file, not from the patch.** A
+  paraphrased comment stays as the file has it, a comment line someone
+  else deleted is not resurrected, and nothing the patch did not address is
+  rewritten. The file's own line endings survive (a CRLF file stays CRLF
+  with an LF-only patch), and a file that ends without a newline keeps
+  ending that way through a middle edit and through a final-line rewrite
+  (`\ No newline at end of file` is honored).
+- **Shadow validation** parses the whole post-patch file and returns
+  `ERROR`/`MISSING` nodes as positioned diagnostics (`line:col: unexpected
+  …`) with the patch rejected, so broken code never reaches the disk and
+  the model gets something actionable in the same turn. Grammars (`rust`,
+  `python`, `javascript`, `typescript`, `tsx`) are compiled in but loaded
+  lazily per file type; a file type without one — or a grammar that fails
+  to load — is a logged warning and an apply, recorded as
+  `SyntaxCheck::Skipped`, never a block.
+- `apply_patch_file` canonicalizes first (patching through a symlink
+  updates its target, keeping the link) and preserves the target's
+  permission bits. A no-op patch writes nothing. `render_patch` offers the
+  same pipeline in memory with no IO.
+- `ApplyOptions` carries the knobs: `similarity_threshold` (0.60),
+  `ambiguity_margin` (0.05), `search_window` (±250 lines, `None` = whole
+  file) and `validate_syntax` (true). `ApplyReport` returns per-hunk
+  anchors (line, exact, similarity), the syntax outcome, and warnings for
+  a miscounted hunk header, a fuzzy anchor that moved, or a missing
+  grammar.
+- Tests: unit coverage for the tokenizer/similarity boundaries (comment
+  paraphrase vs code change, attributes, strings, Korean text), the parser
+  (CRLF, bare empty context line, EOF marker, multi-file refusal), the
+  anchoring rules (exact precedence, moved block, nearest of two,
+  equidistant ambiguity, margin boundary, out-of-order hunks) and the
+  atomic write; `tests/patch_engine.rs` covers the issue's acceptance
+  criteria end to end on real files, including `one bad hunk leaves the
+  file byte-identical` and `a syntax error writes nothing`. Docs:
+  `docs/patch-engine.md` (+ `.ko.md`).
+- Known gaps, left for their own decisions: no RPC method yet (the engine
+  is a library seam; the daemon's backends still own file writes), no
+  C/Go/Java grammars, and a hunk still applies whole-or-not-at-all — fuzz
+  is about *where*, not *what*.
+
 ### Added — pluggable OS sandbox, first cut: the bwrap driver (#33)
 
 - `sandbox = "auto" | "bwrap" | "seatbelt" | "docker" | "none"` at the

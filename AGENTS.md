@@ -33,6 +33,8 @@ Persistence goes through `src/store.rs` (`Store`, tokio-rusqlite wrapper, sessio
 
 **Sandbox (`src/sandbox/`)**: one declarative policy (`sandbox = "auto" | "bwrap" | "seatbelt" | "docker" | "none"`, global / per backend / per session) compiled into the driver's native launcher. `decide()` is the only place the rules live: an explicit request that the backend or host cannot honor is an error naming the cause and choices (never a silent fallback), `auto` may fall back and reports why, and a serve-mode backend (opencode, mimo) resolves to `unsupported` rather than `none` because it has no per-session child to wrap. Spawn-mode backends launch through `ResolvedBackend::spawn_ndjson`, so every one of them inherits the policy; the compiler (`bwrap::compile_args`) is pure and golden-tested, the planner (`compile_policy`) resolves symlinks and refuses `/` or credential paths as writable.
 
+**Patch engine (`src/patch/`)**: applies one file's unified diff from an agent. Four stages — parse, anchor every hunk, render a shadow file, parse it with Tree-sitter — run without touching the disk; only then does `atomic::replace` write (temp file + rename), so any failure leaves the file byte-identical. Anchoring is strongest-evidence-first: a byte-exact block outranks fuzzy, a pure insertion uses its line number, and the rest are scored by token similarity with a distance tie-break and an ambiguity margin (`ambiguous` rather than a guess). Context lines are written back from the *file* (comment wording and untouched lines survive), the file's line endings survive, and a file type without a grammar applies with a logged warning (`SyntaxCheck::Skipped`) instead of failing. Knobs live in `ApplyOptions`; `render_patch` is the same pipeline with no IO.
+
 ## Key Directories
 
 | Path | Purpose |
@@ -44,6 +46,7 @@ Persistence goes through `src/store.rs` (`Store`, tokio-rusqlite wrapper, sessio
 | `src/state.rs` | Pure serializable session state (phases, open turn, parked ask, rollups) + the `sessions.state.json` checkpoint shape — no IO, no async, no process types (`tests/state_boundary.rs` enforces it) |
 | `src/store.rs` | SQLite + FTS5 persistence (`Store::open` / `Store::in_memory`) |
 | `src/skills_hub/` | Skill package manager: discovery, fetch, install lifecycle, target roots |
+| `src/patch/` | Fuzzy patch engine: unified-diff parse → anchor → shadow render → Tree-sitter validation → one atomic write |
 | `src/channel.rs` + `telegram.rs`/`slack.rs`/`discord.rs` | Chat bridge + per-platform adapters |
 | `src/relay.rs`, `src/bin/damon-relay.rs` | E2E-encrypted outbound tunnel (X25519 + AES-256-GCM) |
 | `src/sandbox/` | OS-level isolation: the declarative policy (`SandboxRequest` → `SandboxDecision`), the thin `SandboxDriver` trait, and the bwrap driver (`bwrap.rs`: policy → launcher argv, availability probe). Resolved per session at the spawn point (`ResolvedBackend::spawn_ndjson`); seatbelt/docker are follow-ups to #33 |
