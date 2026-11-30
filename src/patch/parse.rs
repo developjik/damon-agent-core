@@ -166,13 +166,15 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Hunk>, ParseError> {
         // boundary — a body line pair (`-­- x` / `+++ y` for a `--` comment)
         // is never followed by a hunk header without that header belonging
         // to a new file.
-        // ...but only once the current hunk has taken everything its header
-        // declared: `diff -U0` of a one-file change can end a hunk whose
-        // whole body is `--- old note` / `+++ new note`, with the file's next
-        // `@@` right after it.
-        let hunk_complete =
-            hunk.old_count() == hunk.declared_old && hunk.new_count() == hunk.declared_new;
-        if hunk_complete
+        // ...but only once the hunk body has started: `diff -U0` of a
+        // one-file change can end a hunk whose whole body is
+        // `--- old note` / `+++ new note`, with the file's next `@@` right
+        // after it. Reading a header pair as body cannot corrupt a file
+        // once the hunk has begun, so an early pair is always body; a pair
+        // after body lines is a boundary even when the hunk header lied
+        // about its line count — refusing a strange patch is better than
+        // mixing two files.
+        if !hunk.lines.is_empty()
             && line.starts_with("--- ")
             && raw
                 .get(index + 1)
@@ -416,6 +418,26 @@ index 1111111..2222222 100644
 +A
 --- old/two.txt\t2026-11-30 10:00:00
 +++ new/two.txt\t2026-11-30 10:00:00
+@@ -1,1 +1,1 @@
+-b
++B
+";
+        let err = parse(patch).unwrap_err();
+        assert!(matches!(err, ParseError::MultiFile { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_second_file_is_detected_even_when_the_first_hunk_miscounted() {
+        // The first hunk declares five lines and carries one; the second
+        // file's header must still be a boundary rather than body.
+        let patch = "\
+--- a/one.txt
++++ b/one.txt
+@@ -1,5 +1,5 @@
+-a
++A
+--- a/two.txt
++++ b/two.txt
 @@ -1,1 +1,1 @@
 -b
 +B

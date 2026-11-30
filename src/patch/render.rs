@@ -96,6 +96,7 @@ pub(crate) fn render(original: &[FileLine<'_>], hunks: &[Hunk], anchors: &[Ancho
         for line in &hunk.lines {
             match line.kind {
                 HunkLineKind::Context => {
+                    quote = track_quote(quote, &line.text);
                     if let Some(&file_index) = mapped.get(&old_index) {
                         while cursor < file_index {
                             out.push((Cow::Borrowed(original[cursor].0), original[cursor].1));
@@ -115,6 +116,7 @@ pub(crate) fn render(original: &[FileLine<'_>], hunks: &[Hunk], anchors: &[Ancho
                     old_index += 1;
                 }
                 HunkLineKind::Remove => {
+                    quote = track_quote(quote, &line.text);
                     if let Some(&file_index) = mapped.get(&old_index)
                         && file_index >= cursor
                     {
@@ -132,7 +134,7 @@ pub(crate) fn render(original: &[FileLine<'_>], hunks: &[Hunk], anchors: &[Ancho
                     } else {
                         rebase(&line.text, shift.as_ref())
                     };
-                    quote = multiline_quote(quote, &line.text);
+                    quote = track_quote(quote, &line.text);
                     out.push((text, newline));
                     last_is_added = true;
                 }
@@ -174,20 +176,23 @@ pub(crate) fn render(original: &[FileLine<'_>], hunks: &[Hunk], anchors: &[Ancho
     text
 }
 
-/// `(patch prefix, file prefix)` when the hunk's added lines have to move
-/// to a different indentation level to stay inside their context.
+/// How far (in characters of one whitespace character) added lines have to
+/// move to stay inside their context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shift {
+    pad: char,
+    delta: isize,
+}
+
+/// The indentation move for the hunk's added lines, or `None`.
 ///
 /// Only *code* lines may decide the shift. A comment that someone moved
 /// into an `if` says nothing about where the code block lives, and blank
 /// lines say even less. If two code lines imply different shifts, the
 /// answer is "no uniform shift", so nothing is rewritten.
-fn indent_shift(
-    hunk: &Hunk,
-    anchor: &Anchor,
-    original: &[FileLine<'_>],
-) -> Option<(String, String)> {
+fn indent_shift(hunk: &Hunk, anchor: &Anchor, original: &[FileLine<'_>]) -> Option<Shift> {
     let old: Vec<&str> = hunk.old_lines().collect();
-    let mut decided: Option<(String, String)> = None;
+    let mut decided: Option<Shift> = None;
     for &(old_index, file_index) in &anchor.pairs {
         let patch_line = old[old_index];
         let tokens = score::tokenize(patch_line);
@@ -205,9 +210,21 @@ fn indent_shift(
             // move and there is nothing to rebase.
             return None;
         }
-        let shift = (patch_prefix.to_string(), file_prefix.to_string());
-        match &decided {
-            Some(existing) if existing != &shift => return None,
+        // Nested lines sit at different depths but move by the same number
+        // of characters; compare the move, not the absolute prefixes.
+        let pad = patch_prefix.chars().next()?;
+        if !patch_prefix.chars().all(|c| c == pad)
+            || !file_prefix.chars().all(|c| c == pad)
+            || patch_prefix.len() == file_prefix.len()
+        {
+            return None;
+        }
+        let shift = Shift {
+            pad,
+            delta: file_prefix.len() as isize - patch_prefix.len() as isize,
+        };
+        match decided {
+            Some(existing) if existing != shift => return None,
             Some(_) => {}
             None => decided = Some(shift),
         }
@@ -215,9 +232,9 @@ fn indent_shift(
     decided
 }
 
-/// Track an open triple-quoted Python string while writing added lines: the
-/// leading whitespace inside a literal is data, not code indentation, and
-/// must not be rebased. Rough by design — it only has to be conservative
+/// Track an open triple-quoted Python string across the lines the renderer
+/// walks (kept context, removed, added): the leading whitespace inside a
+/// literal is data, not code indentation, and must not be rebased. Rough by design — it only has to be conservative
 /// (skip rebasing) around multi-line strings.
 fn multiline_quote(state: Option<&'static str>, line: &str) -> Option<&'static str> {
     const DELIMITERS: [&str; 2] = ["\"\"\"", "'''"];
@@ -252,14 +269,30 @@ fn leading_whitespace(line: &str) -> &str {
     &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
 }
 
-fn rebase<'a>(line: &'a str, shift: Option<&(String, String)>) -> Cow<'a, str> {
-    let Some((from, to)) = shift else {
+fn rebase<'a>(line: &'a str, shift: Option<&Shift>) -> Cow<'a, str> {
+    let Some(shift) = shift else {
         return Cow::Borrowed(line);
     };
-    match line.strip_prefix(from.as_str()) {
-        Some(rest) => Cow::Owned(format!("{to}{rest}")),
-        None => Cow::Borrowed(line),
+    let indent = leading_whitespace(line);
+    if indent.is_empty() || !indent.chars().all(|c| c == shift.pad) {
+        return Cow::Borrowed(line);
     }
+    if shift.delta >= 0 {
+        let extra: String = std::iter::repeat_n(shift.pad, shift.delta as usize).collect();
+        Cow::Owned(format!("{extra}{line}"))
+    } else {
+        let strip = ((-shift.delta) as usize).min(indent.len());
+        Cow::Owned(line[strip..].to_string())
+    }
+}
+
+/// Update the multi-line-string state, ignoring comment-only lines (a `"""`
+/// inside a comment is prose, not a delimiter).
+fn track_quote(state: Option<&'static str>, line: &str) -> Option<&'static str> {
+    if score::tokenize(line).comment_only() {
+        return state;
+    }
+    multiline_quote(state, line)
 }
 
 #[cfg(test)]
@@ -293,10 +326,24 @@ mod tests {
     }
 
     #[test]
-    fn rebase_rewrites_only_a_matching_prefix() {
-        let shift = Some(("    ".to_string(), "        ".to_string()));
-        assert_eq!(rebase("    save();", shift.as_ref()), "        save();");
-        assert_eq!(rebase("save();", shift.as_ref()), "save();");
+    fn rebase_moves_by_the_delta_not_to_a_fixed_prefix() {
+        let deeper = Some(Shift { pad: ' ', delta: 4 });
+        assert_eq!(rebase("    save();", deeper.as_ref()), "        save();");
+        // Nested lines move by the same delta, not to the same depth.
+        assert_eq!(
+            rebase("        body();", deeper.as_ref()),
+            "            body();"
+        );
+        // A top-level line is not part of the block.
+        assert_eq!(rebase("save();", deeper.as_ref()), "save();");
+        // Tabs are a different indentation style; leave them alone.
+        assert_eq!(rebase("\tsave();", deeper.as_ref()), "\tsave();");
         assert_eq!(rebase("    save();", None), "    save();");
+
+        let shallower = Some(Shift {
+            pad: ' ',
+            delta: -4,
+        });
+        assert_eq!(rebase("        save();", shallower.as_ref()), "    save();");
     }
 }

@@ -436,6 +436,51 @@ fn a_moved_comment_does_not_rebase_the_code_beside_it() {
 }
 
 #[test]
+fn a_nested_block_that_moved_as_a_whole_still_rebases() {
+    // The `if` moved one level deeper and its body moved with it: both
+    // patch lines shift by the same four columns, at different depths.
+    let dir = temp_dir("python-nested-shift");
+    let body = "def save(enabled):\n    if enabled:\n        if other:\n            store()\n";
+    let path = write(&dir, "tool.py", body);
+    let patch = "\
+@@ -1,3 +1,3 @@
+ def save(enabled):
+     if other:
+-        store()
++        persist()
+";
+    let report = apply(&path, patch).unwrap();
+    assert_eq!(report.syntax, SyntaxCheck::Clean("python"));
+    assert_eq!(
+        contents(&path),
+        "def save(enabled):\n    if enabled:\n        if other:\n            persist()\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn triple_quotes_in_a_comment_do_not_switch_off_rebasing() {
+    let dir = temp_dir("python-quote-comment");
+    let body =
+        "def save(enabled):\n    if enabled:\n        # \"\"\"save the result\n        store()\n";
+    let path = write(&dir, "tool.py", body);
+    let patch = "\
+@@ -1,3 +1,3 @@
+ def save(enabled):
+     # \"\"\"save the result
+-    store()
++    persist()
+";
+    let report = apply(&path, patch).unwrap();
+    assert_eq!(report.syntax, SyntaxCheck::Clean("python"));
+    assert_eq!(
+        contents(&path),
+        "def save(enabled):\n    if enabled:\n        # \"\"\"save the result\n        persist()\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_multiline_string_value_is_not_reindented() {
     // The call moves into the `if`; the string's own line breaks are data.
     let dir = temp_dir("python-multiline");
