@@ -200,7 +200,7 @@ pub fn hash_directory(dir: &Path) -> Option<String> {
         }
         hasher.update([0]);
     }
-    Some(format!("{:x}", hasher.finalize()))
+    Some(hex::encode(hasher.finalize()))
 }
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Option<()> {
@@ -289,6 +289,10 @@ mod tests {
         std::fs::write(s.join("sub").join("run.sh"), "#!/bin/sh\n").unwrap();
         std::fs::write(s.join(".DS_Store"), "noise").unwrap();
         let h1 = hash_directory(&s).unwrap();
+        assert_eq!(
+            h1,
+            "a042f2bb476b4872ee05b743edb8ddc40e9adbbd857e226f93e36979c0424ebe"
+        );
 
         // Same content, different timestamps and extra ignored file.
         std::fs::write(s.join("SKILL.md"), "body").unwrap(); // bumps mtime
