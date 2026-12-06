@@ -278,7 +278,7 @@ pub fn source_signature_from_tree(tree: &Value, dir: &str) -> Option<String> {
     }
     lines.sort();
     let joined = lines.join("\n");
-    Some(format!("{:x}", Sha256::digest(joined.as_bytes())))
+    Some(hex::encode(Sha256::digest(joined.as_bytes())))
 }
 
 #[cfg(test)]
@@ -308,6 +308,10 @@ mod tests {
         assert_eq!(blobs_under(&tree, ".").len(), 3);
         let sig = source_signature_from_tree(&tree, "skills/pdf").unwrap();
         assert_eq!(sig.len(), 64);
+        assert_eq!(
+            sig,
+            "b7d3c216afb5f95f1a8be9e3e94870a960f94ee0bf9d10f4a7e21a6fc9c72743"
+        );
         assert_ne!(
             sig,
             source_signature_from_tree(&tree, "skills/other").unwrap()
