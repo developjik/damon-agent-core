@@ -222,7 +222,7 @@ async fn cancel_hung_turn_unblocks_session_delete() {
     // retry until the turn actually unwinds. Requests dispatch
     // concurrently, so the cancel and turn replies can arrive in either
     // order.
-    let (turn_reply, cancel_reply) =
+    let (turn_reply, cancel_reply, delete_id) =
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let mut next_id = 3u64;
             let (mut turn, mut cancel) = (None, None);
@@ -248,7 +248,7 @@ async fn cancel_hung_turn_unblocks_session_delete() {
                     Err(_) => continue,
                 }
                 if let (Some(t), Some(c)) = (turn.clone(), cancel.clone()) {
-                    break (t, c);
+                    break (t, c, next_id);
                 }
             }
         })
@@ -278,10 +278,10 @@ async fn cancel_hung_turn_unblocks_session_delete() {
 
     rpc_send(
         &mut ws,
-        json!({"id":90,"method":"session.delete","params":{"sessionId":session_id}}),
+        json!({"id":delete_id,"method":"session.delete","params":{"sessionId":session_id}}),
     )
     .await;
-    let reply = read_reply(&mut ws, 90).await;
+    let reply = read_reply(&mut ws, delete_id).await;
     assert_eq!(reply["result"]["deleted"], true, "reply: {reply}");
     // The row is gone — the session was actually deleted.
     assert!(
