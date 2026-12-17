@@ -587,7 +587,7 @@ dependencies = [
  "parking_lot",
  "rand_core 0.10.1",
  "reqwest",
- "rusqlite",
+ "rusqlite 0.43.0",
  "rustls",
  "serde",
  "serde_json",
@@ -1864,6 +1864,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusqlite"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
+dependencies = [
+ "bitflags",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "hashlink",
+ "libsqlite3-sys",
+ "smallvec",
+ "sqlite-wasm-rs",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2298,7 +2313,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cef2b2b09428079c22bf68cb48170c80b4f8c9c3ae1879aabfc22a94b5eaf2a1"
 dependencies = [
  "crossbeam-channel",
- "rusqlite",
+ "rusqlite 0.42.0",
  "tokio",
 ]
 
