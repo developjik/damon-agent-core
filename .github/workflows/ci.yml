@@ -181,7 +181,7 @@ jobs:
             shasum -a 256 damon-${{ matrix.target }}.tar.gz > damon-${{ matrix.target }}.tar.gz.sha256
           fi
           ls -la damon-*.tar.gz*
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: damon-*.tar.gz*
       - name: Homebrew formula — generate, publish asset, sync tap
