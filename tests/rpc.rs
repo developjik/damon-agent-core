@@ -173,8 +173,7 @@ async fn session_create_validates_the_sandbox_param() {
     let relaunched = log
         .lock()
         .iter()
-        .filter(|config| config.cwd == dir)
-        .last()
+        .rfind(|config| config.cwd == dir)
         .cloned()
         .expect("a relaunch config");
     assert_eq!(
