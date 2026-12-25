@@ -107,11 +107,14 @@ async fn read_reply(ws: &mut Ws, id: u64) -> Value {
 async fn session_create_validates_the_sandbox_param() {
     let (_state, store, addr) = serve(test_config(None)).await;
     let (mut ws, _) = ws_connect(&format!("ws://{addr}/ws")).await;
+    let dir = std::env::temp_dir().join(format!("damon-sandbox-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cwd = dir.to_string_lossy().to_string();
 
     rpc_send(
         &mut ws,
         json!({"id":1,"method":"session.create",
-               "params":{"cwd":"/tmp","sandbox":"bubblewrap"}}),
+               "params":{"cwd":cwd.as_str(),"sandbox":"bubblewrap"}}),
     )
     .await;
     let bad = read_reply(&mut ws, 1).await;
@@ -124,7 +127,7 @@ async fn session_create_validates_the_sandbox_param() {
         rpc_send(
             &mut ws,
             json!({"id":id,"method":"session.create",
-                   "params":{"cwd":"/tmp","sandbox":mode}}),
+                   "params":{"cwd":cwd.as_str(),"sandbox":mode}}),
         )
         .await;
         let ok = read_reply(&mut ws, id).await;
@@ -160,7 +163,6 @@ async fn session_create_validates_the_sandbox_param() {
     .await;
     let _ = read_reply(&mut ws, 8).await;
     let log = common::mock_config_log();
-    log.lock().clear();
     rpc_send(
         &mut ws,
         json!({"id":9,"method":"session.resume","params":{"sessionId":id}}),
@@ -168,7 +170,12 @@ async fn session_create_validates_the_sandbox_param() {
     .await;
     let restarted = read_reply(&mut ws, 9).await;
     assert!(restarted["result"]["sessionId"].is_string(), "{restarted}");
-    let relaunched = log.lock().last().cloned().expect("a relaunch config");
+    let relaunched = log
+        .lock()
+        .iter()
+        .rfind(|config| config.cwd == dir)
+        .cloned()
+        .expect("a relaunch config");
     assert_eq!(
         relaunched.sandbox,
         Some(damon_core::sandbox::SandboxRequest::None),
