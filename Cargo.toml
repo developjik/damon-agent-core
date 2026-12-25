@@ -29,7 +29,7 @@ tokio = { version = "1", features = ["full"] }
 toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tokio-rusqlite = "0.9.0"
+tokio-rusqlite = "0.10.0"
 rusqlite = { version = "0.43", features = ["bundled"] }
 uuid = { version = "1.26.1", features = ["v4"] }
 tokio-tungstenite = "0.30.0"
